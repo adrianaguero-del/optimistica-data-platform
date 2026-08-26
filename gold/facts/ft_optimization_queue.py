@@ -1,45 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# =====================================================================================
-# OPTIMISTICA - GOLD - FACT OPTIMIZATION QUEUE
-#
-# Fuente:
-#   optimistica.colgappoptimizationqueue
-#
-# Destino:
-#   optimistica.ind_ft_optimization_queue_optimistica
-#
-# Grano:
-#   una fila por Silver._id.
-#
-# PK lógica:
-#   optimization_queue_id = Silver._id.
-#
-# Atributo temporal por documento:
-#   scenario_horizon_planning_dttm =
-#       CAST(Silver.scenario_horizonplanningdate_raw AS TIMESTAMP).
-#   Se ubica en la fact porque puede variar entre documentos del mismo escenario.
-#
-# Medida:
-#   timespent_qty = Silver.timespent_minutes.
-#   No se deriva ni carga una segunda medida desde startdate/enddate.
-#
-# Escritura:
-#   reconstrucción completa mediante overwrite(F.lit(True)).
-#   La condición TRUE reemplaza explícitamente todas las filas.
-#
-# Reglas de FK:
-#   - clave natural nula/vacía: miembro desconocido -1;
-#   - clave natural informada y no encontrada: FAIL;
-#   - ninguna FK puede quedar NULL.
-#
-# Uso:
-#   spark-submit ft_optimization_queue.py <load_process_id>
-# =====================================================================================
+"""Construye la fact Gold de Optimization Queue.
+
+Grano: una fila por ``Silver.round``.
+``optimization_queue_id`` conserva el ``_id`` representante para trazabilidad.
+
+Uso:
+    spark-submit ft_optimization_queue.py <load_process_id>
+"""
 
 import sys
 import traceback
-from typing import Dict, List, Sequence, Tuple
+from typing import List, Tuple
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -47,68 +19,9 @@ from pyspark.sql import functions as F
 
 ORIGEN = "optimistica.colgappoptimizationqueue"
 DESTINO = "optimistica.ind_ft_optimization_queue_optimistica"
-
 DESCONOCIDO_ID = -1
-DESCONOCIDO_TEXTO = "N/A"
 
-DIMENSIONES: Dict[str, Dict[str, str]] = {
-    "scenario": {
-        "tabla": "optimistica.ind_dim_scenario_optimistica",
-        "id": "scenario_id",
-        "nk": "scenario_cd",
-        "source_nk": "_scenario_nk",
-        "tipo_nk": "int",
-    },
-    "scenarioattached": {
-        "tabla": "optimistica.ind_dim_scenarioattached_optimistica",
-        "id": "scenarioattached_id",
-        "nk": "scenarioattached_name_desc",
-        "source_nk": "_scenarioattached_nk",
-        "tipo_nk": "string",
-    },
-    "scope": {
-        "tabla": "optimistica.ind_dim_scope_optimistica",
-        "id": "scope_id",
-        "nk": "scope_desc",
-        "source_nk": "_scope_nk",
-        "tipo_nk": "string",
-    },
-    "host": {
-        "tabla": "optimistica.ind_dim_host_optimistica",
-        "id": "host_id",
-        "nk": "host_desc",
-        "source_nk": "_host_nk",
-        "tipo_nk": "string",
-    },
-    "status": {
-        "tabla": "optimistica.ind_dim_status_optimistica",
-        "id": "status_id",
-        "nk": "status_desc",
-        "source_nk": "_status_nk",
-        "tipo_nk": "string",
-    },
-}
-
-COLUMNAS_ORIGEN = (
-    "_id",
-    "scenario_id",
-    "scenarioattached_name",
-    "scope",
-    "host",
-    "status",
-    "operationtype",
-    "round",
-    "checked",
-    "startdate",
-    "enddate",
-    "scenario_horizonplanningdate_raw",
-    "timespent_minutes",
-    "lastoptimizationusermongoid",
-    "dwdate",
-    "dwentitypk",
-)
-
-CONTRATO_DESTINO: Sequence[Tuple[str, Tuple[str, ...]]] = (
+CONTRATO_DESTINO = (
     ("optimization_queue_id", ("string",)),
     ("scenario_id", ("int",)),
     ("scenarioattached_id", ("int",)),
@@ -120,8 +33,9 @@ CONTRATO_DESTINO: Sequence[Tuple[str, Tuple[str, ...]]] = (
     ("checked_ind", ("boolean",)),
     ("fecha_inicial_dttm", ("timestamp", "timestamp_ntz")),
     ("fecha_final_dttm", ("timestamp", "timestamp_ntz")),
+    ("scenario_horizon_planning_dttm", ("timestamp", "timestamp_ntz")),
     (
-        "scenario_horizon_planning_dttm",
+        "scenarioattached_horizon_planning_dttm",
         ("timestamp", "timestamp_ntz"),
     ),
     ("timespent_qty", ("decimal(18,6)",)),
@@ -129,6 +43,51 @@ CONTRATO_DESTINO: Sequence[Tuple[str, Tuple[str, ...]]] = (
     ("dw_dttm", ("timestamp", "timestamp_ntz")),
     ("dw_entity_pk_cd", ("string",)),
     ("load_process_id", ("bigint",)),
+)
+
+# nombre, tabla, ID sustituto, clave natural de dimensión,
+# clave natural preparada desde Silver y tipo de la clave natural.
+DIMENSIONES: Tuple[Tuple[str, str, str, str, str, str], ...] = (
+    (
+        "scenario",
+        "optimistica.ind_dim_scenario_optimistica",
+        "scenario_id",
+        "scenario_cd",
+        "_scenario_nk",
+        "int",
+    ),
+    (
+        "scenarioattached",
+        "optimistica.ind_dim_scenarioattached_optimistica",
+        "scenarioattached_id",
+        "scenarioattached_name_desc",
+        "_scenarioattached_nk",
+        "string",
+    ),
+    (
+        "scope",
+        "optimistica.ind_dim_scope_optimistica",
+        "scope_id",
+        "scope_desc",
+        "_scope_nk",
+        "string",
+    ),
+    (
+        "host",
+        "optimistica.ind_dim_host_optimistica",
+        "host_id",
+        "host_desc",
+        "_host_nk",
+        "string",
+    ),
+    (
+        "status",
+        "optimistica.ind_dim_status_optimistica",
+        "status_id",
+        "status_desc",
+        "_status_nk",
+        "string",
+    ),
 )
 
 
@@ -148,13 +107,9 @@ def crear_spark() -> SparkSession:
         .config("spark.sql.catalog.spark_catalog.type", "hive")
         .getOrCreate()
     )
-
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     spark.conf.set("spark.sql.ansi.enabled", "false")
-    spark.conf.set(
-        "spark.sql.legacy.timeParserPolicy",
-        "CORRECTED",
-    )
+    spark.conf.set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
     spark.sparkContext.setLogLevel("WARN")
     return spark
 
@@ -162,698 +117,263 @@ def crear_spark() -> SparkSession:
 def obtener_load_process_id() -> int:
     if len(sys.argv) != 2:
         raise RuntimeError(
-            "Uso: spark-submit "
-            "ft_optimization_queue.py "
-            "<load_process_id>"
+            "Uso: spark-submit ft_optimization_queue.py <load_process_id>"
         )
 
     try:
         valor = int(sys.argv[1])
     except ValueError as exc:
-        raise RuntimeError(
-            "load_process_id debe ser numérico"
-        ) from exc
+        raise RuntimeError("load_process_id debe ser numérico") from exc
 
     if valor <= 0:
-        raise RuntimeError(
-            "load_process_id debe ser mayor que cero"
-        )
-
+        raise RuntimeError("load_process_id debe ser mayor que cero")
     return valor
 
 
-def normalizar_columnas(df: DataFrame) -> DataFrame:
-    nombres = [columna.lower() for columna in df.columns]
-
-    if len(nombres) != len(set(nombres)):
-        raise RuntimeError(
-            "Hay columnas duplicadas al normalizar a minúsculas"
-        )
-
-    return df.toDF(*nombres)
-
-
-def esquema(df: DataFrame) -> List[Tuple[str, str]]:
-    return [
-        (
-            campo.name.lower(),
-            campo.dataType.simpleString().lower(),
-        )
-        for campo in df.schema.fields
-    ]
-
-
-def validar_existe(
-    spark: SparkSession,
-    tabla: str,
-) -> None:
-    if not spark.catalog.tableExists(tabla):
-        raise RuntimeError("No existe tabla %s" % tabla)
-
-
-def texto_normalizado(nombre: str):
+def texto(nombre: str):
+    """Normaliza una clave textual; blanco se trata como NULL."""
     valor = F.trim(F.col(nombre).cast("string"))
-
-    return F.when(
-        valor.isNull() | (valor == ""),
-        F.lit(None).cast("string"),
-    ).otherwise(valor)
+    return F.when(valor == "", F.lit(None).cast("string")).otherwise(valor)
 
 
-def validar_contrato_destino(
-    spark: SparkSession,
-) -> None:
-    validar_existe(spark, DESTINO)
-
-    real = esquema(
-        normalizar_columnas(spark.table(DESTINO))
-    )
-
-    nombres_reales = [nombre for nombre, _ in real]
-    nombres_esperados = [
-        nombre for nombre, _ in CONTRATO_DESTINO
+def validar_contrato_destino(spark: SparkSession) -> None:
+    """Valida por metadata las 18 columnas y sus tipos; no escanea datos."""
+    real = [
+        (campo.name.lower(), campo.dataType.simpleString().lower())
+        for campo in spark.table(DESTINO).schema.fields
     ]
+    esperadas = [nombre for nombre, _ in CONTRATO_DESTINO]
 
-    errores = []
+    if [nombre for nombre, _ in real] != esperadas:
+        raise RuntimeError("La tabla Gold no tiene las 18 columnas esperadas")
 
-    if nombres_reales != nombres_esperados:
-        errores.append("columnas u orden distintos")
-    else:
-        tipos = dict(real)
-
-        for columna, admitidos in CONTRATO_DESTINO:
-            if tipos[columna] not in admitidos:
-                errores.append(
-                    "%s es %s; se esperaba %s"
-                    % (
-                        columna,
-                        tipos[columna],
-                        " o ".join(admitidos),
-                    )
-                )
-
+    tipos = dict(real)
+    errores = [
+        "%s=%s" % (nombre, tipos[nombre])
+        for nombre, admitidos in CONTRATO_DESTINO
+        if tipos[nombre] not in admitidos
+    ]
     if errores:
-        log("Esquema real destino: %s" % real)
-
-        for error in errores:
-            log("  contrato: %s" % error)
-
-        raise RuntimeError(
-            "%s no cumple el contrato esperado" % DESTINO
-        )
+        raise RuntimeError("Tipos incompatibles en Gold: %s" % ", ".join(errores))
 
 
-def preparar_origen(
-    spark: SparkSession,
-) -> DataFrame:
-    validar_existe(spark, ORIGEN)
+def cargar_origen(spark: SparkSession) -> DataFrame:
+    """Selecciona y tipa únicamente las columnas que consume la fact."""
+    silver = spark.table(ORIGEN)
+    silver = silver.toDF(*(columna.lower() for columna in silver.columns))
 
-    df = normalizar_columnas(spark.table(ORIGEN))
+    horizonte_raw = texto("scenario_horizonplanningdate_raw")
 
-    faltantes = [
-        columna
-        for columna in COLUMNAS_ORIGEN
-        if columna not in df.columns
-    ]
-
-    if faltantes:
-        raise RuntimeError(
-            "%s no contiene: %s"
-            % (ORIGEN, ", ".join(faltantes))
-        )
-
-    horizonte_raw = texto_normalizado(
-        "scenario_horizonplanningdate_raw"
-    )
-
-    preparado = df.select(
-        texto_normalizado("_id").alias(
-            "optimization_queue_id"
-        ),
-        F.col("scenario_id").cast("int").alias(
-            "_scenario_nk"
-        ),
-        texto_normalizado(
-            "scenarioattached_name"
-        ).alias("_scenarioattached_nk"),
-        texto_normalizado("scope").alias("_scope_nk"),
-        texto_normalizado("host").alias("_host_nk"),
-        texto_normalizado("status").alias("_status_nk"),
-        texto_normalizado("operationtype").alias(
-            "operation_type_cd"
-        ),
-        texto_normalizado("round").alias("round_cd"),
-        F.col("checked").cast("boolean").alias(
-            "checked_ind"
-        ),
-        F.col("startdate").cast("timestamp").alias(
-            "fecha_inicial_dttm"
-        ),
-        F.col("enddate").cast("timestamp").alias(
-            "fecha_final_dttm"
-        ),
+    origen = silver.select(
+        texto("_id").alias("optimization_queue_id"),
+        F.col("scenario_id").cast("int").alias("_scenario_nk"),
+        texto("scenarioattached_name").alias("_scenarioattached_nk"),
+        texto("scope").alias("_scope_nk"),
+        texto("host").alias("_host_nk"),
+        texto("status").alias("_status_nk"),
+        texto("operationtype").alias("operation_type_cd"),
+        texto("round").alias("round_cd"),
+        F.col("checked").cast("boolean").alias("checked_ind"),
+        F.col("startdate").cast("timestamp").alias("fecha_inicial_dttm"),
+        F.col("enddate").cast("timestamp").alias("fecha_final_dttm"),
         horizonte_raw.alias("_scenario_horizon_raw"),
         horizonte_raw.cast("timestamp").alias(
             "scenario_horizon_planning_dttm"
         ),
+        F.col("scenarioattached_horizonplanningdate")
+        .cast("timestamp")
+        .alias("scenarioattached_horizon_planning_dttm"),
         F.col("timespent_minutes")
         .cast("decimal(18,6)")
         .alias("timespent_qty"),
-        texto_normalizado(
-            "lastoptimizationusermongoid"
-        ).alias("last_optimization_user_cd"),
-        F.col("dwdate").cast("timestamp").alias(
-            "dw_dttm"
+        texto("lastoptimizationusermongoid").alias(
+            "last_optimization_user_cd"
         ),
-        texto_normalizado("dwentitypk").alias(
-            "dw_entity_pk_cd"
-        ),
+        F.col("dwdate").cast("timestamp").alias("dw_dttm"),
+        texto("dwentitypk").alias("dw_entity_pk_cd"),
     )
 
-    metricas = preparado.agg(
+    metricas = origen.agg(
         F.count("*").alias("filas"),
-        F.countDistinct(
-            "optimization_queue_id"
-        ).alias("ids"),
         F.countDistinct("round_cd").alias("rounds"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col(
-                        "optimization_queue_id"
-                    ).isNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("ids_nulos"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("round_cd").isNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("rounds_nulos"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col(
-                        "scenario_horizon_planning_dttm"
-                    ).isNotNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("con_horizonte"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("_scenario_horizon_raw").isNotNull()
-                    & F.col(
-                        "scenario_horizon_planning_dttm"
-                    ).isNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
+        F.countDistinct("optimization_queue_id").alias("ids"),
+        F.count(F.when(F.col("round_cd").isNull(), 1)).alias("rounds_nulos"),
+        F.count(
+            F.when(
+                F.col("_scenario_horizon_raw").isNotNull()
+                & F.col("scenario_horizon_planning_dttm").isNull(),
+                1,
+            )
         ).alias("horizontes_invalidos"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("timespent_qty").isNotNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("con_timespent"),
-    ).collect()[0]
+    ).first()
 
-    log("Filas Silver                    : %s" % metricas["filas"])
-    log("IDs distintos                   : %s" % metricas["ids"])
-    log("Rounds distintos                : %s" % metricas["rounds"])
-    log(
-        "Filas con horizonte           : %s"
-        % metricas["con_horizonte"]
-    )
-    log(
-        "Filas con timespent_qty        : %s"
-        % metricas["con_timespent"]
-    )
-
+    if metricas["filas"] == 0:
+        raise RuntimeError("Silver vacía: no se sobrescribe Gold")
+    if metricas["rounds_nulos"] or metricas["rounds"] != metricas["filas"]:
+        raise RuntimeError("Silver no contiene una fila válida por round")
+    if metricas["ids"] != metricas["filas"]:
+        raise RuntimeError("Silver repite _id representantes")
     if metricas["horizontes_invalidos"]:
         raise RuntimeError(
-            "%s valores de "
-            "scenario_horizonplanningdate_raw no pudieron "
-            "convertirse a TIMESTAMP"
+            "%s valores de scenario_horizonplanningdate_raw son inválidos"
             % metricas["horizontes_invalidos"]
         )
 
-    if metricas["filas"] == 0:
-        raise RuntimeError(
-            "Silver vacía: no se sobrescribe Gold"
-        )
-
-    if metricas["ids_nulos"]:
-        raise RuntimeError(
-            "Existen _id nulos o vacíos"
-        )
-
-    if metricas["ids"] != metricas["filas"]:
-        raise RuntimeError(
-            "Silver contiene _id duplicados"
-        )
-
-    if metricas["rounds_nulos"]:
-        raise RuntimeError(
-            "Existen round nulos o vacíos"
-        )
-
-    colisiones = preparado.filter(
-        (
-            F.col("_scenarioattached_nk")
-            == F.lit(DESCONOCIDO_TEXTO)
-        )
-        | (
-            F.col("_scope_nk")
-            == F.lit(DESCONOCIDO_TEXTO)
-        )
-        | (
-            F.col("_host_nk")
-            == F.lit(DESCONOCIDO_TEXTO)
-        )
-        | (
-            F.col("_status_nk")
-            == F.lit(DESCONOCIDO_TEXTO)
-        )
-    ).limit(1).count()
-
-    if colisiones:
-        raise RuntimeError(
-            "Silver usa N/A como clave natural real"
-        )
-
-    return preparado
+    log(
+        "Silver: %s filas, %s rounds"
+        % (metricas["filas"], metricas["rounds"])
+    )
+    return origen
 
 
-def leer_dimension(
+def cargar_dimension(
     spark: SparkSession,
-    nombre: str,
+    spec: Tuple[str, str, str, str, str, str],
 ) -> DataFrame:
-    spec = DIMENSIONES[nombre]
-    tabla = spec["tabla"]
-    columna_id = spec["id"]
-    columna_nk = spec["nk"]
-    tipo_nk = spec["tipo_nk"]
+    """Prepara las dos columnas necesarias para resolver una dimensión."""
+    nombre, tabla, columna_id, columna_nk, _, tipo_nk = spec
+    dimension = spark.table(tabla)
+    dimension = dimension.toDF(
+        *(columna.lower() for columna in dimension.columns)
+    )
 
-    validar_existe(spark, tabla)
+    desconocidos = (
+        dimension.filter(
+            F.col(columna_id).cast("int") == F.lit(DESCONOCIDO_ID)
+        )
+        .limit(2)
+        .count()
+    )
+    if desconocidos != 1:
+        raise RuntimeError("%s debe contener exactamente un ID -1" % tabla)
 
-    df = normalizar_columnas(spark.table(tabla))
+    nk = (
+        texto(columna_nk)
+        if tipo_nk == "string"
+        else F.col(columna_nk).cast(tipo_nk)
+    )
 
-    for columna in (columna_id, columna_nk):
-        if columna not in df.columns:
-            raise RuntimeError(
-                "%s no contiene %s"
-                % (tabla, columna)
-            )
-
-    if tipo_nk == "string":
-        nk = texto_normalizado(columna_nk)
-    else:
-        nk = F.col(columna_nk).cast(tipo_nk)
-
-    lookup = df.select(
-        F.col(columna_id).cast("int").alias(
-            "_%s_id" % nombre
-        ),
+    return dimension.select(
+        F.col(columna_id).cast("int").alias("_%s_id" % nombre),
         nk.alias("_%s_nk_dim" % nombre),
     )
 
-    metricas = lookup.agg(
-        F.count("*").alias("filas"),
-        F.countDistinct(
-            "_%s_id" % nombre
-        ).alias("ids"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("_%s_id" % nombre)
-                    == F.lit(DESCONOCIDO_ID),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("desconocidos"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("_%s_id" % nombre).isNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("ids_nulos"),
-    ).collect()[0]
-
-    if metricas["ids"] != metricas["filas"]:
-        raise RuntimeError(
-            "%s contiene IDs duplicados" % tabla
-        )
-
-    if metricas["desconocidos"] != 1:
-        raise RuntimeError(
-            "%s debe contener exactamente un ID -1"
-            % tabla
-        )
-
-    if metricas["ids_nulos"]:
-        raise RuntimeError(
-            "%s contiene IDs nulos" % tabla
-        )
-
-    reales = lookup.filter(
-        F.col("_%s_id" % nombre)
-        != F.lit(DESCONOCIDO_ID)
-    )
-
-    problema_natural = (
-        reales.groupBy("_%s_nk_dim" % nombre)
-        .count()
-        .filter(
-            F.col("_%s_nk_dim" % nombre).isNull()
-            | (F.col("count") > 1)
-        )
-        .limit(1)
-        .count()
-    )
-
-    if problema_natural:
-        raise RuntimeError(
-            "%s contiene claves naturales nulas "
-            "o duplicadas" % tabla
-        )
-
-    return lookup
-
 
 def resolver_dimensiones(
+    spark: SparkSession,
     origen: DataFrame,
-    lookups: Dict[str, DataFrame],
     load_process_id: int,
 ) -> DataFrame:
+    """Resuelve las cinco FK y falla si una clave informada no existe."""
     unido = origen
 
-    for nombre, spec in DIMENSIONES.items():
+    for spec in DIMENSIONES:
+        nombre, _, _, _, source_nk, _ = spec
+        dimension = cargar_dimension(spark, spec)
         unido = unido.join(
-            lookups[nombre],
-            unido[spec["source_nk"]]
-            == lookups[nombre][
-                "_%s_nk_dim" % nombre
-            ],
+            dimension,
+            unido[source_nk] == dimension["_%s_nk_dim" % nombre],
             "left",
         )
 
-    conflictos_expr = []
-
-    for nombre, spec in DIMENSIONES.items():
-        conflictos_expr.append(
-            F.coalesce(
-                F.sum(
-                    F.when(
-                        F.col(
-                            spec["source_nk"]
-                        ).isNotNull()
-                        & F.col(
-                            "_%s_id" % nombre
-                        ).isNull(),
-                        1,
-                    ).otherwise(0)
-                ),
-                F.lit(0),
+    conflictos = unido.agg(
+        *[
+            F.count(
+                F.when(
+                    F.col(source_nk).isNotNull()
+                    & F.col("_%s_id" % nombre).isNull(),
+                    1,
+                )
             ).alias(nombre)
-        )
-
-    conflictos = (
-        unido.agg(*conflictos_expr)
-        .collect()[0]
-        .asDict()
-    )
-
+            for nombre, _, _, _, source_nk, _ in DIMENSIONES
+        ]
+    ).first().asDict()
     conflictos = {
-        nombre: cantidad
-        for nombre, cantidad in conflictos.items()
-        if cantidad
+        nombre: valor for nombre, valor in conflictos.items() if valor
     }
 
     if conflictos:
-        raise RuntimeError(
-            "Claves informadas sin dimensión: %s"
-            % conflictos
+        raise RuntimeError("Claves informadas sin dimensión: %s" % conflictos)
+
+    columnas_fk = [
+        F.coalesce(
+            F.col("_%s_id" % nombre),
+            F.lit(DESCONOCIDO_ID),
         )
+        .cast("int")
+        .alias(columna_id)
+        for nombre, _, columna_id, _, _, _ in DIMENSIONES
+    ]
 
     return unido.select(
         "optimization_queue_id",
-        F.coalesce(
-            F.col("_scenario_id"),
-            F.lit(DESCONOCIDO_ID),
-        ).cast("int").alias("scenario_id"),
-        F.coalesce(
-            F.col("_scenarioattached_id"),
-            F.lit(DESCONOCIDO_ID),
-        ).cast("int").alias("scenarioattached_id"),
-        F.coalesce(
-            F.col("_scope_id"),
-            F.lit(DESCONOCIDO_ID),
-        ).cast("int").alias("scope_id"),
-        F.coalesce(
-            F.col("_host_id"),
-            F.lit(DESCONOCIDO_ID),
-        ).cast("int").alias("host_id"),
-        F.coalesce(
-            F.col("_status_id"),
-            F.lit(DESCONOCIDO_ID),
-        ).cast("int").alias("status_id"),
+        *columnas_fk,
         "operation_type_cd",
         "round_cd",
         "checked_ind",
         "fecha_inicial_dttm",
         "fecha_final_dttm",
         "scenario_horizon_planning_dttm",
+        "scenarioattached_horizon_planning_dttm",
         "timespent_qty",
         "last_optimization_user_cd",
         "dw_dttm",
         "dw_entity_pk_cd",
-        F.lit(load_process_id)
-        .cast("bigint")
-        .alias("load_process_id"),
+        F.lit(load_process_id).cast("bigint").alias("load_process_id"),
     )
 
 
-def validar_pre_escritura(
-    origen: DataFrame,
-    fact: DataFrame,
-) -> None:
-    filas_origen = origen.count()
-    filas_fact = fact.count()
-
-    if filas_origen != filas_fact:
-        raise RuntimeError(
-            "Los joins alteraron el grano: "
-            "origen=%s fact=%s"
-            % (filas_origen, filas_fact)
-        )
-
+def validar_fact(fact: DataFrame, filas_origen: int) -> int:
+    """Comprueba que los joins no alteraron el grano."""
     metricas = fact.agg(
         F.count("*").alias("filas"),
-        F.countDistinct(
-            "optimization_queue_id"
-        ).alias("ids"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("scenario_id").isNull()
-                    | F.col(
-                        "scenarioattached_id"
-                    ).isNull()
-                    | F.col("scope_id").isNull()
-                    | F.col("host_id").isNull()
-                    | F.col("status_id").isNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("fk_nulas"),
-    ).collect()[0]
+        F.countDistinct("round_cd").alias("rounds"),
+    ).first()
 
-    if metricas["ids"] != metricas["filas"]:
+    if metricas["filas"] != filas_origen:
         raise RuntimeError(
-            "La fact preparada contiene IDs duplicados"
+            "Los joins alteraron el grano: origen=%s fact=%s"
+            % (filas_origen, metricas["filas"])
         )
-
-    if metricas["fk_nulas"]:
-        raise RuntimeError(
-            "La fact preparada contiene FK nulas"
-        )
-
-    desconocidos = fact.agg(
-        *[
-            F.coalesce(
-                F.sum(
-                    F.when(
-                        F.col("%s_id" % nombre)
-                        == F.lit(DESCONOCIDO_ID),
-                        1,
-                    ).otherwise(0)
-                ),
-                F.lit(0),
-            ).alias(nombre)
-            for nombre in DIMENSIONES
-        ]
-    ).collect()[0].asDict()
-
-    log(
-        "Filas con FK = -1              : %s"
-        % desconocidos
-    )
+    if metricas["rounds"] != metricas["filas"]:
+        raise RuntimeError("La fact preparada no contiene una fila por round")
+    return metricas["filas"]
 
 
 def escribir_y_validar(
     spark: SparkSession,
-    origen: DataFrame,
     fact: DataFrame,
+    filas_esperadas: int,
     load_process_id: int,
 ) -> None:
-    validar_contrato_destino(spark)
-
+    """Reemplaza la fact y verifica el resultado mínimo del commit."""
     fact.writeTo(DESTINO).overwrite(F.lit(True))
     spark.catalog.refreshTable(DESTINO)
 
-    destino = normalizar_columnas(
-        spark.table(DESTINO)
-    )
-
+    destino = spark.table(DESTINO)
     metricas = destino.agg(
         F.count("*").alias("filas"),
-        F.countDistinct(
-            "optimization_queue_id"
-        ).alias("ids"),
         F.countDistinct("round_cd").alias("rounds"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col(
-                        "scenario_horizon_planning_dttm"
-                    ).isNotNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("con_horizonte"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("timespent_qty").isNotNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("con_timespent"),
-        F.min("load_process_id").alias("min_load"),
-        F.max("load_process_id").alias("max_load"),
-        F.coalesce(
-            F.sum(
-                F.when(
-                    F.col("scenario_id").isNull()
-                    | F.col(
-                        "scenarioattached_id"
-                    ).isNull()
-                    | F.col("scope_id").isNull()
-                    | F.col("host_id").isNull()
-                    | F.col("status_id").isNull(),
-                    1,
-                ).otherwise(0)
-            ),
-            F.lit(0),
-        ).alias("fk_nulas"),
-    ).collect()[0]
+        F.min("load_process_id").alias("load_min"),
+        F.max("load_process_id").alias("load_max"),
+    ).first()
 
-    filas_origen = origen.count()
-    horizontes_origen = origen.filter(
-        F.col("scenario_horizon_planning_dttm").isNotNull()
-    ).count()
-
-    if metricas["filas"] != filas_origen:
+    if metricas["filas"] != filas_esperadas:
         raise RuntimeError(
-            "Conteo final distinto: origen=%s destino=%s"
-            % (filas_origen, metricas["filas"])
+            "Conteo final distinto: esperado=%s destino=%s"
+            % (filas_esperadas, metricas["filas"])
         )
-
-    if metricas["ids"] != metricas["filas"]:
-        raise RuntimeError(
-            "optimization_queue_id no es único"
-        )
-
-    if metricas["con_horizonte"] != horizontes_origen:
-        raise RuntimeError(
-            "Se perdieron valores de horizonte entre Silver y Gold"
-        )
-
-    if metricas["fk_nulas"]:
-        raise RuntimeError(
-            "Gold contiene FK nulas"
-        )
-
+    if metricas["rounds"] != metricas["filas"]:
+        raise RuntimeError("round_cd no es único en Gold")
     if (
-        metricas["min_load"] != load_process_id
-        or metricas["max_load"] != load_process_id
+        metricas["load_min"] != load_process_id
+        or metricas["load_max"] != load_process_id
     ):
-        raise RuntimeError(
-            "El overwrite no reemplazó completamente "
-            "la carga anterior"
-        )
+        raise RuntimeError("El overwrite no reemplazó completamente la carga")
 
-    origen_ids = origen.select(
-        "optimization_queue_id"
-    )
-    destino_ids = destino.select(
-        "optimization_queue_id"
-    )
-
-    faltantes = origen_ids.join(
-        destino_ids,
-        "optimization_queue_id",
-        "left_anti",
-    ).limit(1).count()
-
-    sobrantes = destino_ids.join(
-        origen_ids,
-        "optimization_queue_id",
-        "left_anti",
-    ).limit(1).count()
-
-    if faltantes or sobrantes:
-        raise RuntimeError(
-            "Los IDs de Gold no coinciden con Silver"
-        )
-
-    log("Filas finales Gold              : %s" % metricas["filas"])
-    log("IDs distintos Gold              : %s" % metricas["ids"])
-    log("Rounds distintos Gold           : %s" % metricas["rounds"])
     log(
-        "Filas con horizonte           : %s"
-        % metricas["con_horizonte"]
-    )
-    log(
-        "Filas con timespent_qty        : %s"
-        % metricas["con_timespent"]
-    )
-    log(
-        "load_process_id MIN/MAX         : %s / %s"
-        % (
-            metricas["min_load"],
-            metricas["max_load"],
-        )
+        "Gold: %s filas, %s rounds, load_process_id=%s"
+        % (metricas["filas"], metricas["rounds"], load_process_id)
     )
 
 
@@ -864,47 +384,24 @@ def main() -> int:
     try:
         load_process_id = obtener_load_process_id()
         spark = crear_spark()
+        validar_contrato_destino(spark)
 
-        log("=" * 72)
+        log("=" * 64)
         log("OPTIMISTICA - GOLD - FT OPTIMIZATION QUEUE")
-        log("Grano: una fila por Silver._id")
-        log("Horizonte: scenario_horizon_planning_dttm")
-        log("Medida: timespent_qty")
+        log("Grano: una fila por Silver.round")
         log("load_process_id: %s" % load_process_id)
-        log("=" * 72)
+        log("=" * 64)
 
-        origen = preparar_origen(spark).cache()
+        origen = cargar_origen(spark).cache()
         cacheados.append(origen)
+        filas_origen = origen.count()
 
-        lookups = {}
-
-        for nombre in DIMENSIONES:
-            lookup = leer_dimension(
-                spark,
-                nombre,
-            ).cache()
-            cacheados.append(lookup)
-            lookups[nombre] = lookup
-
-        fact = resolver_dimensiones(
-            origen,
-            lookups,
-            load_process_id,
-        ).cache()
+        fact = resolver_dimensiones(spark, origen, load_process_id).cache()
         cacheados.append(fact)
+        filas_fact = validar_fact(fact, filas_origen)
 
-        validar_pre_escritura(origen, fact)
-
-        escribir_y_validar(
-            spark,
-            origen,
-            fact,
-            load_process_id,
-        )
-
-        log("=" * 72)
+        escribir_y_validar(spark, fact, filas_fact, load_process_id)
         log("CARGA FT OPTIMIZATION QUEUE OK")
-        log("=" * 72)
         return 0
 
     except Exception as exc:
@@ -919,7 +416,6 @@ def main() -> int:
                 df.unpersist()
             except Exception:
                 pass
-
         if spark is not None:
             spark.stop()
 

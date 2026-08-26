@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # OPTIMISTICA - STG (Bronze) -> CLEANSED (Silver)
-# Grano: una fila por _id. Reconstruccion completa desde todo STG.
+# Grano: una fila por round. Reconstruccion completa desde todo STG.
 # Uso: spark-submit stg_to_silver.py <load_process_id>
 
 import sys
@@ -62,7 +62,24 @@ COLUMNAS_ORIGEN = [
     "batch_id",
 ]
 
-COLUMNAS_FIRMA = [c for c in COLUMNAS_ORIGEN if c not in {"_id", "batch_id"}]
+# Dos documentos del mismo round pueden diferir solamente en identificadores y
+# marcas tecnicas. Estos campos no forman parte de la equivalencia funcional
+# confirmada por el equipo de origen.
+COLUMNAS_TECNICAS_ROUND = {
+    "_id",
+    "dwdate",
+    "dwentitypk",
+    "batch_id",
+    # En DEV replica dwdate y varia entre documentos equivalentes del mismo
+    # round. Se conserva en el representante, pero no define su equivalencia.
+    "scenario_horizonplanningdate",
+}
+COLUMNAS_FIRMA_DOCUMENTO = [
+    c for c in COLUMNAS_ORIGEN if c not in {"_id", "batch_id"}
+]
+COLUMNAS_FIRMA_NEGOCIO = [
+    c for c in COLUMNAS_ORIGEN if c not in COLUMNAS_TECNICAS_ROUND
+]
 
 FORMATOS_FECHA = [
     "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSX",
@@ -93,8 +110,9 @@ def log(msg):
 
 
 def obtener_load_process_id() -> int:
-    # Siempre viene del disparo (NiFi -> CDE): permite rastrear una corrida
-    # desde el orquestador hasta Silver y evita que un reintento genere otro.
+    # Siempre viene del DAG Silver (Airflow -> CDE): permite rastrear una
+    # corrida desde el orquestador hasta Silver y evita que un retry genere
+    # otro valor.
     if len(sys.argv) != 2:
         raise RuntimeError(
             "Uso: spark-submit stg_to_silver.py <load_process_id>"
@@ -196,6 +214,9 @@ def firma_fila(columnas):
 def tipar(df: DataFrame) -> DataFrame:
     return (
         df
+        # round es la clave funcional. Normalizar espacios antes de validar,
+        # agrupar y escribir evita crear dos claves por diferencias invisibles.
+        .withColumn("round", F.trim(F.col("round").cast("string")))
         .withColumn("startdate_ts", a_timestamp("startdate"))
         .withColumn("enddate_ts", a_timestamp("enddate"))
         .withColumn("dwdate_ts", a_timestamp("dwdate"))
@@ -230,6 +251,7 @@ def validar_datos(df: DataFrame) -> None:
             "timespent_invalido",
         ),
         contar(F.col("_id").isNull() | (F.trim(F.col("_id")) == ""), "sin_id"),
+        contar(F.col("round").isNull() | (F.col("round") == ""), "sin_round"),
         contar(F.col("batch_id").isNull(), "sin_batch"),
         contar(F.col("enddate_ts") < F.col("startdate_ts"), "duracion_negativa"),
     ]
@@ -248,6 +270,8 @@ def validar_datos(df: DataFrame) -> None:
 
     if r["sin_id"]:
         raise RuntimeError("%s filas sin _id" % r["sin_id"])
+    if r["sin_round"]:
+        raise RuntimeError("%s filas sin round" % r["sin_round"])
     # batch_id es el primer criterio de seleccion: un NULL degradaria en
     # silencio a dwdate.
     if r["sin_batch"]:
@@ -268,11 +292,14 @@ def validar_datos(df: DataFrame) -> None:
 
 
 def deduplicar_mismo_batch(df: DataFrame) -> DataFrame:
-    df_f = df.withColumn("_firma", firma_fila(COLUMNAS_FIRMA))
+    df_f = df.withColumn(
+        "_firma_documento",
+        firma_fila(COLUMNAS_FIRMA_DOCUMENTO),
+    )
 
     conflictos = (
         df_f.groupBy("_id", "batch_id")
-        .agg(F.countDistinct("_firma").alias("n"))
+        .agg(F.countDistinct("_firma_documento").alias("n"))
         .filter(F.col("n") > 1)
     )
     n = conflictos.count()
@@ -283,14 +310,120 @@ def deduplicar_mismo_batch(df: DataFrame) -> DataFrame:
             "%s claves _id + batch_id con mas de una version distinta" % n
         )
 
-    return df_f.dropDuplicates(["_id", "batch_id", "_firma"]).drop("_firma")
+    return (
+        df_f
+        .dropDuplicates(["_id", "batch_id", "_firma_documento"])
+        .drop("_firma_documento")
+    )
 
 
-def seleccionar_por_id(df: DataFrame) -> DataFrame:
-    ventana = Window.partitionBy("_id").orderBy(
+def validar_equivalencia_por_round(df: DataFrame) -> None:
+    """Falla si un round contiene más de una versión funcional."""
+    df_f = df.withColumn(
+        "_firma_negocio",
+        firma_fila(COLUMNAS_FIRMA_NEGOCIO),
+    )
+    conflictos = (
+        df_f.groupBy("round")
+        .agg(
+            F.countDistinct("_firma_negocio").alias("versiones"),
+            F.count(F.lit(1)).alias("documentos"),
+        )
+        .filter(F.col("versiones") > 1)
+    )
+    n = conflictos.count()
+    if n > 0:
+        for fila in conflictos.orderBy(F.col("versiones").desc()).limit(10).collect():
+            log("   round conflictivo -> %s" % fila)
+        raise RuntimeError(
+            "%s round contienen mas de una version funcional" % n
+        )
+
+
+def informar_variacion_tecnica_por_round(df: DataFrame) -> None:
+    """Expone variaciones técnicas excluidas de la equivalencia funcional.
+
+    `scenario_horizonplanningdate` replica `dwdate` en la evidencia DEV y por
+    eso no decide si dos documentos del mismo round son equivalentes. Aun así,
+    no debe colapsarse en silencio: estas métricas dejan visible qué valor
+    terminará resolviendo el orden determinístico del representante.
+    """
+    horizonte = F.coalesce(
+        F.trim(F.col("scenario_horizonplanningdate").cast("string")),
+        F.lit("__NULL__"),
+    )
+    dwdate = F.coalesce(
+        F.trim(F.col("dwdate").cast("string")),
+        F.lit("__NULL__"),
+    )
+
+    por_round = (
+        df.groupBy("round")
+        .agg(
+            F.countDistinct(horizonte).alias("horizontes"),
+            F.countDistinct(dwdate).alias("dwdates"),
+        )
+        .cache()
+    )
+    try:
+        metricas = por_round.agg(
+            F.sum(
+                F.when(F.col("horizontes") > 1, 1).otherwise(0)
+            ).alias("rounds_horizonte_variable"),
+            F.sum(
+                F.when(F.col("dwdates") > 1, 1).otherwise(0)
+            ).alias("rounds_dwdate_variable"),
+        ).collect()[0]
+
+        horizonte_fila = F.trim(
+            F.col("scenario_horizonplanningdate").cast("string")
+        )
+        dwdate_fila = F.trim(F.col("dwdate").cast("string"))
+        diferencias = df.filter(
+            ~horizonte_fila.eqNullSafe(dwdate_fila)
+        ).count()
+
+        log(
+            "Rounds con scenario_horizon variable: %s"
+            % (metricas["rounds_horizonte_variable"] or 0)
+        )
+        log(
+            "Rounds con dwdate variable          : %s"
+            % (metricas["rounds_dwdate_variable"] or 0)
+        )
+        log(
+            "Filas scenario_horizon != dwdate (null-safe): %s"
+            % diferencias
+        )
+
+        variables_horizonte = metricas["rounds_horizonte_variable"] or 0
+        if variables_horizonte:
+            log(
+                "AVISO: scenario_horizonplanningdate varia dentro de %s "
+                "round; Silver conservara el valor del representante"
+                % variables_horizonte
+            )
+            for fila in (
+                por_round.filter(F.col("horizontes") > 1)
+                .orderBy(F.col("horizontes").desc())
+                .limit(10)
+                .collect()
+            ):
+                # Row se comporta como una tupla; envolverlo evita que el
+                # operador % intente usar cada columna como un argumento.
+                log("   variacion tecnica -> %s" % (fila,))
+    finally:
+        por_round.unpersist()
+
+
+def seleccionar_por_round(df: DataFrame) -> DataFrame:
+    # Aunque los documentos equivalentes permitan elegir cualquiera, un orden
+    # total hace que reruns con el mismo STG conserven el representante. Una
+    # captura posterior del round puede elegir un _id mas reciente por diseño.
+    ventana = Window.partitionBy("round").orderBy(
         F.col("batch_id").desc_nulls_last(),
         F.col("dwdate_ts").desc_nulls_last(),
-        F.col("dwentitypk").desc_nulls_last(),
+        F.col("_id").desc_nulls_last(),
     )
     return (
         df.withColumn("_rn", F.row_number().over(ventana))
@@ -361,9 +494,19 @@ def validar_resultado(spark: SparkSession, esperadas: int):
         raise RuntimeError(
             "Escritas %s filas, esperadas %s" % (r["filas"], esperadas)
         )
+    if r["sin_round"]:
+        raise RuntimeError(
+            "Silver contiene %s filas sin round" % r["sin_round"]
+        )
+    if r["rounds"] != r["filas"]:
+        raise RuntimeError(
+            "Silver no quedo con una fila por round: %s filas, %s rounds"
+            % (r["filas"], r["rounds"])
+        )
+    # Cada representante debe seguir identificando un unico documento fuente.
     if r["ids"] != r["filas"]:
         raise RuntimeError(
-            "Silver no quedo con una fila por _id: %s filas, %s ids"
+            "Silver repite _id representantes: %s filas, %s ids"
             % (r["filas"], r["ids"])
         )
     return r["filas"], r["rounds"], r["sin_round"]
@@ -405,21 +548,24 @@ def main() -> int:
         df_dedup = deduplicar_mismo_batch(df_tipado).cache()
         cacheados.append(df_dedup)
 
-        df_por_id = seleccionar_por_id(df_dedup).cache()
-        cacheados.append(df_por_id)
+        validar_equivalencia_por_round(df_dedup)
+        informar_variacion_tecnica_por_round(df_dedup)
 
-        ids_origen = df_dedup.select("_id").distinct().count()
-        filas_por_id = df_por_id.count()
-        log("_id distintos   : %s" % ids_origen)
-        log("Colapsadas      : %s" % (df_dedup.count() - filas_por_id))
+        df_por_round = seleccionar_por_round(df_dedup).cache()
+        cacheados.append(df_por_round)
 
-        if filas_por_id != ids_origen:
+        rounds_origen = df_dedup.select("round").distinct().count()
+        filas_por_round = df_por_round.count()
+        log("Rounds distintos: %s" % rounds_origen)
+        log("Colapsadas      : %s" % (df_dedup.count() - filas_por_round))
+
+        if filas_por_round != rounds_origen:
             raise RuntimeError(
-                "Seleccion por _id no cerro: %s ids contra %s filas"
-                % (ids_origen, filas_por_id)
+                "Seleccion por round no cerro: %s rounds contra %s filas"
+                % (rounds_origen, filas_por_round)
             )
 
-        df_final = agregar_derivadas(df_por_id, load_process_id).cache()
+        df_final = agregar_derivadas(df_por_round, load_process_id).cache()
         cacheados.append(df_final)
 
         validar_contrato(esquema_de(df_final), "DATAFRAME")
@@ -431,7 +577,6 @@ def main() -> int:
         log("=" * 60)
         log("CARGA SILVER OK")
         log("Filas en Silver : %s" % filas)
-        # Observacion tecnica: varios _id pueden compartir el mismo round.
         log("Rounds distintos: %s" % rounds)
         log("Filas sin round : %s" % sin_round)
         log("=" * 60)

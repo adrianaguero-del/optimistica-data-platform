@@ -124,6 +124,10 @@ dag = DAG(
     # Evita dos ejecuciones simultaneas de este DAG. No protege contra una
     # ejecucion manual de un job Gold desde CDE en paralelo (ver docstring).
     max_active_runs=1,
+    max_active_tasks=4,
+    # Limita incidentes de infraestructura donde las tareas permanecen en
+    # queued sin que el executor llegue a iniciar sus worker pods.
+    dagrun_timeout=timedelta(hours=2),
 )
 
 
